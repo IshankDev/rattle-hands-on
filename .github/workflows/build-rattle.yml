@@ -1,0 +1,129 @@
+# Builds Anthropic's Rattle compiler from source on a free GitHub-hosted runner.
+# A runner has 4 cores and about 15 GiB of RAM; 24 GiB of swap on /mnt lets the
+# bootstrap finish (a community run of this recipe took 239 minutes in one job).
+name: Build Rattle
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-rattle
+  cancel-in-progress: false
+
+env:
+  RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  EXPECTED_SHA256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine, disk and swap
+        run: |
+          set -euo pipefail
+          nproc
+          free -g
+          grep -m1 'model name' /proc/cpuinfo
+          grep -ow -m1 avx2 /proc/cpuinfo | head -1 || echo "no avx2"
+          df -h / /mnt
+          # Free disk the build does not need, only if the runner is short of space.
+          avail_kb=$(df --output=avail -k /mnt | tail -1 | tr -d ' ')
+          if [ "$avail_kb" -lt 62914560 ]; then
+            echo "Less than 60 GiB free on /mnt; removing unused preinstalled toolchains"
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+            sudo docker image prune -af >/dev/null 2>&1 || true
+          fi
+          sudo mkdir -p /mnt/work/src /mnt/work/dist /mnt/work/logs /mnt/work/artifact
+          sudo chown -R "$USER" /mnt/work
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 24G /mnt/swapfile && sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile >/dev/null && sudo swapon /mnt/swapfile
+          free -g
+          swapon --show
+          df -h / /mnt
+          date -u +%Y-%m-%dT%H:%M:%SZ | tee /mnt/work/logs/job-start.txt
+
+      - name: Sample memory and swap while building
+        run: |
+          nohup bash -c 'while true; do
+            printf "%s mem_used_mib=%s swap_used_mib=%s disk_avail=%s\n" "$(date -u +%H:%M:%SZ)" \
+              "$(free -m | awk "/^Mem:/ {print \$3}")" "$(free -m | awk "/^Swap:/ {print \$3}")" "$(df -h --output=avail /mnt | tail -1 | tr -d " ")"
+            sleep 30
+          done' > /mnt/work/logs/memory-samples.log 2>&1 &
+          echo "sampler pid $!"
+          sleep 2
+          cat /mnt/work/logs/memory-samples.log
+
+      - name: Clone anthropics/rattle
+        run: |
+          set -euo pipefail
+          cd /mnt/work/src
+          git init -q .
+          git remote add origin https://github.com/anthropics/rattle.git
+          git fetch -q --depth 1 origin "$RATTLE_COMMIT"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='cloned %H %cI %s'
+          du -sh /mnt/work/src
+          ls
+
+      - name: Build Rattle from source
+        id: build
+        env:
+          SRC: /mnt/work/src
+          OUT: /mnt/work/dist
+          LOGS: /mnt/work/logs
+        run: |
+          chmod +x scripts/build-rattle.sh scripts/bootstrap-resumable.sh
+          scripts/build-rattle.sh
+
+      - name: Summarize timing, memory and swap
+        if: always()
+        run: |
+          cd /mnt/work/logs
+          {
+            echo "job start: $(cat job-start.txt 2>/dev/null)"
+            echo "summary at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); if (kv[1] == "mem_used_mib" && kv[2] + 0 > m) m = kv[2] + 0; if (kv[1] == "swap_used_mib" && kv[2] + 0 > s) s = kv[2] + 0 } }
+                 END { printf "peak RAM used (30 s samples):  %d MiB\npeak swap used (30 s samples): %d MiB\nsamples: %d\n", m, s, NR }' memory-samples.log 2>/dev/null
+            grep -E '^\[.*\] Stage [0-5]( done)?$' bootstrap.log 2>/dev/null || true
+          } | tee -a timings.txt
+          free -g
+          df -h /mnt
+
+      - name: Package artifacts
+        if: always()
+        run: |
+          set -uo pipefail
+          A=/mnt/work/artifact
+          mkdir -p "$A/dist" "$A/logs" "$A/toolchain-sources"
+          cp -a /mnt/work/dist/. "$A/dist/" 2>/dev/null || true
+          if [ -f /mnt/work/src/rattle/build/rattle ]; then
+            cp /mnt/work/src/rattle/build/rattle "$A/dist/rattle"
+            sha256sum "$A/dist/rattle" | tee "$A/dist/rattle.sha256"
+          fi
+          cp -a /mnt/work/logs/. "$A/logs/" 2>/dev/null || true
+          # The toolchain around the compiler: upstream's Bazel module, standard library and proofs, at the pinned commit.
+          if [ -d /mnt/work/src/rattle ]; then
+            tar -C /mnt/work/src --exclude='rattle/build' --exclude='.git' -I 'zstd -10 -T0' \
+              -cf "$A/toolchain-sources/rattle-sources-${RATTLE_COMMIT:0:9}.tar.zst" .
+          fi
+          cp scripts/build-rattle.sh scripts/bootstrap-resumable.sh "$A/logs/" || true
+          du -sh "$A"/* || true
+          ls -laR "$A" | head -60
+
+      - name: Upload compiler, toolchain, logs and timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rattle-compiler-${{ github.run_id }}
+          path: /mnt/work/artifact
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: warn
