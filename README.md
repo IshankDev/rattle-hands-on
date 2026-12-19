@@ -1,6 +1,6 @@
 # rattle-hands-on
 
-Hands-on notes and a free build of [Anthropic's Rattle](https://github.com/anthropics/rattle), for a Medium article planned for Wednesday, Dec 23, 2026.
+Hands-on notes, benchmarks, and a reproducible source build of [Anthropic's Rattle](https://github.com/anthropics/rattle).
 
 Rattle is an Apache-2.0 research-preview language: Rust-like, with dependent types and its own proof assistant. Anthropic ships no prebuilt compiler, and its README asks for 32 GiB of RAM for the bootstrap. This repository builds the compiler from source on a free GitHub-hosted runner (4 cores, about 15 GiB of RAM) with 24 GiB of swap on `/mnt`.
 
